@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pit-market-store"
+version = "0.1.0"
+description = "Local point-in-time market-data store for backtests, from free public sources"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["pandas>=2.0", "pyarrow>=14", "numpy", "requests", "yfinance", "tzdata"]
+
+[project.optional-dependencies]
+sql = ["duckdb"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["pitstore*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

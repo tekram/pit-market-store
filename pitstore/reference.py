@@ -1,0 +1,200 @@
+"""Company reference data as it was known on a past day, computed from SEC filings in the store.
+
+``sector_from_sic``      SIC code -> one of 11 sector names (the company's CURRENT code: no sector history)
+``quarters(symbol)``     quarterly revenue, margins, EPS, net income with the date each became public
+                         (first-reported values; Q4 = full year minus three quarters, visible at the 10-K)
+``snapshot(symbol, day, raw_close)``   market cap, float, year-over-year growth, ROE as of ``day``
+"""
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+from . import api, config, store
+
+REVENUE_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet")
+SHARES_TAGS = ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding")
+
+# SIC code ranges -> 11 familiar sector names. First match wins; order matters.
+_SIC_SECTORS = (
+    ((6798, 6798), "Real Estate"), ((6500, 6599), "Real Estate"),
+    ((6000, 6799), "Financial"),
+    ((4900, 4991), "Utilities"),
+    ((1300, 1399), "Energy"), ((2900, 2999), "Energy"), ((4600, 4619), "Energy"), ((1200, 1299), "Energy"),
+    ((2833, 2836), "Healthcare"), ((3841, 3851), "Healthcare"), ((8000, 8099), "Healthcare"),
+    ((8731, 8734), "Healthcare"), ((5912, 5912), "Healthcare"), ((6324, 6324), "Healthcare"),
+    ((4800, 4899), "Communication Services"), ((2710, 2741), "Communication Services"),
+    ((7810, 7841), "Communication Services"),
+    ((3570, 3579), "Technology"), ((3660, 3679), "Technology"), ((3690, 3699), "Technology"),
+    ((7370, 7379), "Technology"), ((3810, 3829), "Technology"),
+    ((1000, 1099), "Basic Materials"), ((1400, 1499), "Basic Materials"), ((2600, 2699), "Basic Materials"),
+    ((2800, 2899), "Basic Materials"), ((3300, 3399), "Basic Materials"), ((800, 899), "Basic Materials"),
+    ((100, 299), "Consumer Defensive"), ((2000, 2199), "Consumer Defensive"), ((5140, 5149), "Consumer Defensive"),
+    ((5400, 5499), "Consumer Defensive"), ((5331, 5331), "Consumer Defensive"), ((2840, 2844), "Consumer Defensive"),
+    ((2200, 2399), "Consumer Cyclical"), ((2500, 2599), "Consumer Cyclical"), ((3000, 3199), "Consumer Cyclical"),
+    ((3630, 3659), "Consumer Cyclical"), ((3710, 3716), "Consumer Cyclical"), ((3940, 3949), "Consumer Cyclical"),
+    ((5200, 5399), "Consumer Cyclical"), ((5500, 5999), "Consumer Cyclical"), ((7000, 7099), "Consumer Cyclical"),
+    ((7900, 7999), "Consumer Cyclical"), ((1520, 1531), "Consumer Cyclical"),
+    ((1500, 1799), "Industrials"), ((3400, 3569), "Industrials"), ((3580, 3629), "Industrials"),
+    ((3720, 3799), "Industrials"), ((4000, 4799), "Industrials"), ((5000, 5199), "Industrials"),
+    ((7300, 7399), "Industrials"), ((8700, 8799), "Industrials"), ((2400, 2499), "Industrials"),
+)
+
+
+def sector_from_sic(sic) -> Optional[str]:
+    try:
+        code = int(str(sic).strip())
+    except (TypeError, ValueError):
+        return None
+    for (lo, hi), name in _SIC_SECTORS:
+        if lo <= code <= hi:
+            return name
+    return None
+
+
+def company_profiles() -> Dict[str, Dict[str, Any]]:
+    df = store.read_parquet(config.table_path("meta", "sec_companies"))
+    if df is None or not len(df):
+        return {}
+    out = {}
+    for r in df.itertuples():
+        out[r.symbol] = {"sector": sector_from_sic(r.sic), "industry": getattr(r, "sic_description", None),
+                         "sic": r.sic}
+    return out
+
+
+def _facts(symbol: str) -> Optional[pd.DataFrame]:
+    df = store.read_parquet(config.root() / "fundamentals" / f"{config.symbol_to_filename(symbol.upper())}.parquet")
+    return df if df is not None and len(df) else None
+
+
+def _first_reported(df: pd.DataFrame) -> pd.DataFrame:
+    """For each (concept, period) keep the FIRST filing: the number the market saw on the day, not a later
+    restatement. ``filed`` of that row is the day it became public."""
+    return df.sort_values("filed").drop_duplicates(["concept", "period_start", "period_end"], keep="first")
+
+
+def _flows(df: pd.DataFrame, tags) -> pd.DataFrame:
+    """Duration facts for the first tag (by priority) that has each period: period_start, period_end, value,
+    filed, days."""
+    f = df[df["concept"].isin(tags) & df["period_start"].notna()].copy()
+    if not len(f):
+        return f
+    f["prio"] = f["concept"].map({t: i for i, t in enumerate(tags)})
+    f = f.sort_values(["period_start", "period_end", "prio", "filed"]) \
+         .drop_duplicates(["period_start", "period_end"], keep="first")
+    f["days"] = (f["period_end"] - f["period_start"]).dt.days
+    return f[["period_start", "period_end", "value", "filed", "days"]]
+
+
+def quarterly_values(df: pd.DataFrame, tags) -> pd.DataFrame:
+    """One row per fiscal quarter: period_end, value, filed. Companies report Q1-Q3 as quarters but the fourth
+    quarter only inside the annual figure, so Q4 = full year - the three quarters, public when the annual report
+    was filed."""
+    f = _flows(_first_reported(df), tags)
+    if not len(f):
+        return pd.DataFrame(columns=["period_end", "value", "filed"])
+    q = f[(f["days"] >= 80) & (f["days"] <= 100)][["period_start", "period_end", "value", "filed"]]
+    rows = [q[["period_end", "value", "filed"]]]
+    have = set(q["period_end"])
+    for y in f[(f["days"] >= 350) & (f["days"] <= 380)].itertuples():
+        if y.period_end in have:
+            continue
+        inside = q[(q["period_start"] >= y.period_start - pd.Timedelta(days=5)) & (q["period_end"] < y.period_end)]
+        if len(inside) == 3:
+            rows.append(pd.DataFrame({"period_end": [y.period_end], "value": [y.value - inside["value"].sum()],
+                                      "filed": [max(y.filed, inside["filed"].max())]}))
+    out = pd.concat(rows, ignore_index=True)
+    return out.drop_duplicates("period_end").sort_values("period_end").reset_index(drop=True)
+
+
+def quarters(symbol: str) -> List[Dict[str, Any]]:
+    """Quarter rows in the shape ``features["fq_quarters"]`` expects (revenue, gross_margin, operating_margin,
+    eps, net_income, period_end, visible_from). Margins in percent."""
+    df = _facts(symbol)
+    if df is None:
+        return []
+    rev = quarterly_values(df, REVENUE_TAGS).rename(columns={"value": "revenue"})
+    if not len(rev):
+        return []
+    out = rev
+    for name, tags in (("gross_profit", ("GrossProfit",)), ("operating_income", ("OperatingIncomeLoss",)),
+                       ("net_income", ("NetIncomeLoss",)), ("eps", ("EarningsPerShareDiluted",
+                                                                    "EarningsPerShareBasic"))):
+        v = quarterly_values(df, tags).rename(columns={"value": name, "filed": f"filed_{name}"})
+        out = out.merge(v, on="period_end", how="left")
+    filed_cols = [c for c in out.columns if c.startswith("filed")]
+    out["visible_from"] = out[filed_cols].max(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["gross_margin"] = 100.0 * out["gross_profit"] / out["revenue"].where(out["revenue"] != 0)
+        out["operating_margin"] = 100.0 * out["operating_income"] / out["revenue"].where(out["revenue"] != 0)
+    rows = []
+    for r in out.itertuples():
+        rows.append({"period_end": r.period_end.date().isoformat(), "visible_from": r.visible_from.date().isoformat(),
+                     **{k: (None if pd.isna(getattr(r, k)) else float(getattr(r, k)))
+                        for k in ("revenue", "gross_margin", "operating_margin", "eps", "net_income")}})
+    return rows
+
+
+def visible(rows: List[Dict[str, Any]], day: date, max_quarters: int = 16) -> List[Dict[str, Any]]:
+    iso = day.isoformat()
+    return [r for r in rows if r["visible_from"] <= iso][-max_quarters:]
+
+
+def _yoy(vis: List[Dict[str, Any]], key: str) -> Optional[float]:
+    """Newest visible quarter vs the quarter ending about a year before it, in percent."""
+    have = [r for r in vis if r.get(key) is not None]
+    if not have:
+        return None
+    last = have[-1]
+    end = pd.Timestamp(last["period_end"])
+    for r in have[:-1]:
+        if abs((end - pd.Timestamp(r["period_end"])).days - 365) <= 20:
+            base = r[key]
+            if base and base > 0:
+                return 100.0 * (last[key] / base - 1.0)
+    return None
+
+
+def _latest_instant(df: pd.DataFrame, tags, day: pd.Timestamp) -> Optional[float]:
+    f = df[df["concept"].isin(tags) & (df["filed"] <= day)]
+    if not len(f):
+        return None
+    return float(f.sort_values(["filed", "period_end"])["value"].iloc[-1])
+
+
+def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: Optional[List[dict]] = None
+             ) -> Dict[str, Any]:
+    """The feature keys the stock rules read, as known on ``day``. Missing inputs leave the key out, so the rule
+    says "no data" instead of guessing."""
+    df = _facts(symbol)
+    out: Dict[str, Any] = {}
+    if df is None:
+        return out
+    ts = pd.Timestamp(day)
+    vis = visible(quarter_rows if quarter_rows is not None else quarters(symbol), day)
+    if vis:
+        out["fq_quarters"] = vis
+    shares = _latest_instant(df, SHARES_TAGS, ts)
+    if shares and raw_close:
+        out["market_cap"] = out["fv_market_cap"] = shares * raw_close
+        out["fv_shares_outstanding"] = shares
+    public_float = _latest_instant(df, ("EntityPublicFloat",), ts)
+    if public_float and raw_close and shares:
+        # Reported once a year in dollars at the price of the report's measurement date: a rough share count.
+        out["float_shares"] = out["fv_float_shares"] = min(public_float / raw_close, shares)
+    for key, src in (("fv_eps_growth_qoq", "eps"), ("fv_sales_growth_qoq", "revenue")):
+        g = _yoy(vis, src)
+        if g is not None:
+            out[key] = g
+    ni = [r["net_income"] for r in vis[-4:] if r.get("net_income") is not None]
+    equity = _latest_instant(df, ("StockholdersEquity",), ts)
+    if len(ni) == 4 and equity and equity > 0:
+        out["fv_roe_pct"] = 100.0 * sum(ni) / equity
+    if out:
+        out["fv_as_of"] = day          # computed for this very day from filings public by then
+        out["fv_source"] = "sec_filings"
+    return out
