@@ -44,6 +44,9 @@ _SIC_SECTORS = (
 )
 
 
+MIN_PLAUSIBLE_CAP, MAX_PLAUSIBLE_CAP = 5e6, 6e12
+
+
 def sector_from_sic(sic) -> Optional[str]:
     try:
         code = int(str(sic).strip())
@@ -127,7 +130,8 @@ def quarters(symbol: str) -> List[Dict[str, Any]]:
         v = quarterly_values(df, tags).rename(columns={"value": name, "filed": f"filed_{name}"})
         out = out.merge(v, on="period_end", how="left")
     filed_cols = [c for c in out.columns if c.startswith("filed")]
-    out["visible_from"] = out[filed_cols].max(axis=1)
+    # a metric the company never reports leaves an all-empty column of the wrong type: force dates before max
+    out["visible_from"] = out[filed_cols].apply(pd.to_datetime, errors="coerce").max(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         out["gross_margin"] = 100.0 * out["gross_profit"] / out["revenue"].where(out["revenue"] != 0)
         out["operating_margin"] = 100.0 * out["operating_income"] / out["revenue"].where(out["revenue"] != 0)
@@ -179,6 +183,10 @@ def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: O
     if vis:
         out["fq_quarters"] = vis
     shares = _latest_instant(df, SHARES_TAGS, ts)
+    # Filers mis-scale share counts (thousands, millions) and foreign issuers report ordinary shares while the US
+    # line trades in depositary receipts: an implausible market cap is left out rather than fed to a rule.
+    if shares and raw_close and not (MIN_PLAUSIBLE_CAP <= shares * raw_close <= MAX_PLAUSIBLE_CAP):
+        shares = None
     if shares and raw_close:
         out["market_cap"] = out["fv_market_cap"] = shares * raw_close
         out["fv_shares_outstanding"] = shares

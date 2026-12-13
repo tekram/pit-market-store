@@ -587,3 +587,14 @@ def test_insider_index_page_links_are_found():
            '<a href="/files/other/2026q3_form345.zip">y</a>'
     links = insiders.parse_index(html)
     assert list(links) == ["2019q1", "2026q3"] and links["2019q1"].startswith("https://www.sec.gov/files/")
+
+
+def test_quarters_survive_a_company_that_reports_no_gross_profit():
+    """Real case (banks, Agilent): one metric has no rows at all; the visible date must still be a date."""
+    from pitstore import reference as R
+    _write_facts()
+    p = config.root() / "fundamentals" / "AAA.parquet"
+    df = pd.read_parquet(p)
+    store.write_parquet(df[~df["concept"].isin(["GrossProfit", "CostOfRevenue", "CostOfGoodsAndServicesSold"])], p)
+    q = R.quarters("AAA")
+    assert len(q) and all(pd.notna(pd.Timestamp(r["visible_from"])) for r in q)
