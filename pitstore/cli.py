@@ -85,6 +85,12 @@ def cmd_nightly(args):
             out["insiders"] = insiders.fetch_insiders()
         except Exception as e:
             out["insiders"] = f"FAILED: {e}"
+        try:        # SEC filings: the stalest companies first, the whole universe every few nights
+            from .sources import edgar
+            liquid = api.universe("liquid_us") if "liquid_us" in api.universes() else []
+            out["edgar"] = edgar.refresh_stalest(liquid, limit=args.edgar_limit)
+        except Exception as e:
+            out["edgar"] = f"FAILED: {e}"
     try:
         out["short_volume"] = S.fetch_finra_short_volume()
     except Exception as e:
@@ -265,6 +271,7 @@ def main(argv=None):
     b.add_argument("--refetch", action="store_true", help="refetch symbols already stored")
     b.add_argument("--symbols-file", default="", help="text file of extra tickers to load, one per line")
     n = add("nightly", cmd_nightly, "top up everything")
+    n.add_argument("--edgar-limit", type=int, default=700, help="SEC companies refreshed per night (0 = none)")
     n.add_argument("--intraday", default="", help="comma list of intraday bar sizes to accrue, e.g. 5m,1h")
     f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | alpaca | short-volume | short-interest | edgar | insiders | tiingo-list | tiingo | "
                                 "macro-events")

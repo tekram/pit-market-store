@@ -711,3 +711,41 @@ def test_alpaca_intraday_pages_resumes_and_splits_regular_from_extended_hours(mo
     monkeypatch.delenv("ALPACA_API_KEY_ID")
     monkeypatch.setattr(alpaca, "credentials", lambda: None)
     assert alpaca.top_up() == {"skipped": "no key"}
+
+
+def test_float_uses_the_price_of_the_measurement_day_and_newest_period_wins():
+    from datetime import date
+    from pitstore import reference as R
+    _write_facts()
+    d = pd.bdate_range("2022-06-01", "2023-06-30")
+    raw = pd.DataFrame({"close": 20.0, "split": 0.0}, index=d)
+    raw.loc[pd.Timestamp("2022-06-30"), "close"] = 40.0            # the day the float was measured
+    raw.loc[pd.Timestamp("2023-03-01"), "split"] = 4.0             # 4-for-1 since
+    s = R.snapshot("AAA", date(2023, 5, 2), 20.0, raw=raw)
+    assert s["float_shares"] == pytest.approx(8_000_000 / 40.0 * 4.0)        # 800,000; today's price would say 400,000
+    assert R.snapshot("AAA", date(2023, 5, 2), 10.0)["float_shares"] == 800_000.0   # no bars: today's price
+
+    # an amended report filed later restates an OLD period: the newer period must stay
+    p = config.root() / "fundamentals" / "AAA.parquet"
+    df = pd.read_parquet(p)
+    late = df[df["concept"] == "EntityPublicFloat"].iloc[[0]].copy()
+    late["period_end"], late["value"], late["filed"] = pd.Timestamp("2021-06-30"), 1.0, pd.Timestamp("2023-04-01")
+    store.write_parquet(pd.concat([df, late], ignore_index=True), p)
+    R._FACTS.clear(); R._INSTANTS.clear()
+    f = R._facts("AAA")
+    assert R._latest_instant(f, ("EntityPublicFloat",), pd.Timestamp("2023-05-02")) == 8_000_000
+    assert R._latest_instant(f, ("EntityPublicFloat",), pd.Timestamp("2023-05-02"), "AAA") == 8_000_000
+
+
+def test_edgar_refresh_takes_the_stalest_companies_first(monkeypatch):
+    import os
+    from pitstore.sources import edgar
+    _write_facts("OLD"); _write_facts("NEW")
+    root = config.root() / "fundamentals"
+    os.utime(root / "OLD.parquet", (1_000_000, 1_000_000))
+    asked = {}
+    monkeypatch.setattr(edgar, "fetch_companies",
+                        lambda syms, **kw: asked.update(syms=list(syms), kw=kw) or {"companies": len(syms)})
+    assert edgar.refresh_stalest(["NEW", "OLD", "NONE"], limit=2) == {"companies": 2}
+    assert asked["syms"] == ["NONE", "OLD"] and asked["kw"] == {"skip_existing": False}     # missing file first
+    assert edgar.refresh_stalest(["NEW"], limit=0) == {"companies": 0}

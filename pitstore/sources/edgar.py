@@ -190,3 +190,16 @@ def fetch_companies(symbols: Iterable[str], *, earnings: bool = True, facts: boo
     stats["session_check"] = check_sessions(store.read_parquet(config.table_path("earnings", "dates")))
     store.log_run("edgar", "sec", **stats)
     return stats
+
+
+def refresh_stalest(symbols: Iterable[str], limit: int = 700) -> Dict[str, int]:
+    """Nightly: re-read the ``limit`` companies whose filings file is oldest (a missing file counts as oldest),
+    so every company is refreshed every few nights and a new quarter shows up within days. About 2 s each."""
+    def age(sym: str) -> float:
+        p = config.root() / "fundamentals" / f"{config.symbol_to_filename(sym)}.parquet"
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    syms = sorted({s.upper() for s in symbols}, key=age)[: max(0, int(limit))]
+    return fetch_companies(syms, skip_existing=False) if syms else {"companies": 0}

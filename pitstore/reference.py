@@ -218,29 +218,74 @@ def _yoy(vis: List[Dict[str, Any]], key: str) -> Optional[float]:
     for r in have[:-1]:
         if abs((end - pd.Timestamp(r["period_end"])).days - 365) <= 20:
             base = r[key]
-            if base and base > 0:
+            # A fourth quarter is the annual figure minus three quarters: a true zero can come out as 1e-17,
+            # and growth over it as 1e18 percent. Below half a cent (EPS) or a dollar there is no base.
+            if base and base > (0.005 if key == "eps" else 1.0):
                 return 100.0 * (last[key] / base - 1.0)
     return None
 
 
-def _latest_instant(df: pd.DataFrame, tags, day: pd.Timestamp, symbol: Optional[str] = None) -> Optional[float]:
-    """Newest value of ``tags`` filed on or before ``day``. With ``symbol`` the sorted rows are kept between
-    calls (a replay asks the same company on every day it has a candidate)."""
+def _newest_period(f: pd.DataFrame) -> pd.DataFrame:
+    """Rows in filing order, each carrying the value of the newest PERIOD filed so far. "Latest filed" alone is
+    wrong: an amended annual report filed a year late restates an old figure and would replace the current one."""
+    f = f.sort_values(["filed", "period_end"], kind="stable")
+    pe = pd.to_datetime(f["period_end"]).to_numpy()
+    val = f["value"].to_numpy(dtype=float)
+    best_val, best_pe = np.empty(len(f)), np.empty(len(f), dtype=pe.dtype)
+    cur = -1
+    for i in range(len(f)):
+        if cur < 0 or pe[i] >= pe[cur]:
+            cur = i
+        best_val[i], best_pe[i] = val[cur], pe[cur]
+    return pd.DataFrame({"filed": pd.to_datetime(f["filed"]).to_numpy(), "value": best_val, "period_end": best_pe})
+
+
+def _latest_instant_row(df: pd.DataFrame, tags, day: pd.Timestamp, symbol: Optional[str] = None):
+    """(value, period_end) of the newest period of ``tags`` among facts filed on or before ``day``, or None.
+    With ``symbol`` the prepared rows are kept between calls (a replay asks the same company every day)."""
     if symbol is None:
-        f = df[df["concept"].isin(tags) & (df["filed"] <= day)]
-        if not len(f):
-            return None
-        return float(f.sort_values(["filed", "period_end"], kind="stable")["value"].iloc[-1])
-    key, stamp = (symbol.upper(), tuple(tags)), _facts_stamp(symbol)
-    hit = _INSTANTS.get(key)
-    if hit is None or hit[0] != stamp:
-        f = df[df["concept"].isin(tags)].sort_values(["filed", "period_end"], kind="stable")
-        hit = _INSTANTS[key] = (stamp, pd.to_datetime(f["filed"]).to_numpy(), f["value"].to_numpy(dtype=float))
-    n = int(np.searchsorted(hit[1], np.datetime64(pd.Timestamp(day)), side="right"))
-    return float(hit[2][n - 1]) if n else None
+        t = _newest_period(df[df["concept"].isin(tags)])
+    else:
+        key, stamp = (symbol.upper(), tuple(tags)), _facts_stamp(symbol)
+        hit = _INSTANTS.get(key)
+        if hit is None or hit[0] != stamp:
+            hit = _INSTANTS[key] = (stamp, _newest_period(df[df["concept"].isin(tags)]))
+        t = hit[1]
+    n = int(np.searchsorted(t["filed"].to_numpy(), np.datetime64(pd.Timestamp(day)), side="right"))
+    if not n:
+        return None
+    return float(t["value"].iloc[n - 1]), pd.Timestamp(t["period_end"].iloc[n - 1])
 
 
-def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: Optional[List[dict]] = None
+def _latest_instant(df: pd.DataFrame, tags, day: pd.Timestamp, symbol: Optional[str] = None) -> Optional[float]:
+    got = _latest_instant_row(df, tags, day, symbol)
+    return None if got is None else got[0]
+
+
+def float_shares_at_measurement(dollars: float, measured: pd.Timestamp, raw: Optional[pd.DataFrame],
+                                day) -> Optional[float]:
+    """The 10-K's public float is dollars at the price of its measurement day (the end of the second fiscal
+    quarter). Shares = dollars / the raw close of THAT day, carried to ``day`` through any split since.
+    ``raw``: unadjusted daily bars (close, split). None when the price of that day is not stored."""
+    if raw is None or not len(raw) or not dollars or dollars <= 0:
+        return None
+    idx = pd.to_datetime(raw["date"] if "date" in raw.columns else raw.index)
+    close, split = raw["close"].to_numpy(dtype=float), raw["split"].to_numpy(dtype=float)
+    upto = np.flatnonzero(idx <= measured)
+    if not len(upto) or (measured - idx[upto[-1]]).days > 10 or not close[upto[-1]] > 0:
+        return None
+    k = 1.0
+    for s in split[(idx > measured) & (idx <= pd.Timestamp(day))]:
+        if s > 0 and s != 1.0:
+            k *= s
+    return dollars / close[upto[-1]] * k
+
+
+MAX_PLAUSIBLE_ROE_PCT = 1000.0      # beyond this the equity figure is a sliver or a mis-tag, not a return
+
+
+def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: Optional[List[dict]] = None,
+             raw: Optional[pd.DataFrame] = None
              ) -> Dict[str, Any]:
     """The feature keys the stock rules read, as known on ``day``. Missing inputs leave the key out, so the rule
     says "no data" instead of guessing."""
@@ -262,15 +307,18 @@ def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: O
         out["fv_shares_outstanding"] = shares
     public_float = _latest_instant(df, ("EntityPublicFloat",), ts, symbol)
     if public_float and raw_close and shares:
-        # Reported once a year in dollars at the price of the report's measurement date: a rough share count.
-        out["float_shares"] = out["fv_float_shares"] = min(public_float / raw_close, shares)
+        # Reported once a year in dollars at the price of the report's measurement date. With the raw bars the
+        # share count uses that day's price; without them, today's price (rough when the stock has moved).
+        fact = _latest_instant_row(df, ("EntityPublicFloat",), ts, symbol) if raw is not None else None
+        exact = float_shares_at_measurement(fact[0], fact[1], raw, day) if fact else None
+        out["float_shares"] = out["fv_float_shares"] = min(exact if exact else public_float / raw_close, shares)
     for key, src in (("fv_eps_growth_qoq", "eps"), ("fv_sales_growth_qoq", "revenue")):
         g = _yoy(vis, src)
         if g is not None:
             out[key] = g
     ni = [r["net_income"] for r in vis[-4:] if r.get("net_income") is not None]
     equity = _latest_instant(df, ("StockholdersEquity",), ts, symbol)
-    if len(ni) == 4 and equity and equity > 0:
+    if len(ni) == 4 and equity and equity > 0 and abs(100.0 * sum(ni) / equity) <= MAX_PLAUSIBLE_ROE_PCT:
         out["fv_roe_pct"] = 100.0 * sum(ni) / equity
     if out:
         out["fv_as_of"] = day          # computed for this very day from filings public by then
