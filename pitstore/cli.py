@@ -184,6 +184,19 @@ def cmd_validate(args):
         for src in store.sources_for(sym):
             for i in quality.check_daily(store.read_daily(src, sym), sym):
                 issues.append({**i, "source": src})
+    first_bar = {}
+    for sym in syms:
+        src = next(iter(store.sources_for(sym)), None)
+        d = store.read_daily(src, sym) if src else None
+        if d is not None and len(d):
+            first_bar[sym] = d["date"].min()
+    try:
+        from . import api
+        e = api.earnings_dates(None)
+        first_filing = e.groupby("symbol")["date"].min().to_dict() if len(e) else {}
+    except Exception:
+        first_filing = {}
+    issues.extend({**i, "source": "yahoo+edgar"} for i in quality.history_vs_filings(first_bar, first_filing))
     df = pd.DataFrame(issues)
     out = config.root() / "_manifest" / "quality_issues.csv"
     out.parent.mkdir(parents=True, exist_ok=True)

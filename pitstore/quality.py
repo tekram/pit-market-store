@@ -115,6 +115,28 @@ def check_daily(df: pd.DataFrame, symbol: str = "") -> List[Dict]:
     return issues
 
 
+def history_vs_filings(first_bar: Dict[str, object], first_filing: Dict[str, object],
+                        min_gap_days: int = 365) -> List[Dict]:
+    """Symbols whose stored prices start more than ``min_gap_days`` after the company's first earnings filing.
+
+    Yahoo sometimes returns only the recent part of a history (PSNL: 7 bars in December 2026 for a company
+    listed since 2019; UTZ: 89 bars). It also happens honestly when a company re-lists after bankruptcy or a
+    ticker passes to a new company, so this is a warning to look at, not an error. ``first_bar`` and
+    ``first_filing`` map symbol -> date."""
+    issues: List[Dict] = []
+    for sym, bar in first_bar.items():
+        filed = first_filing.get(sym)
+        if bar is None or filed is None or pd.isna(bar) or pd.isna(filed):
+            continue
+        gap = (pd.Timestamp(bar).normalize() - pd.Timestamp(filed).tz_localize(None).normalize()).days
+        if gap > min_gap_days:
+            issues.append({"symbol": sym, "check": "history_starts_after_filings", "severity": "warn",
+                           "date": pd.Timestamp(bar).date().isoformat(),
+                           "detail": f"first bar {gap} days after first earnings filing "
+                                     f"({pd.Timestamp(filed).date().isoformat()})"})
+    return issues
+
+
 def reconcile(a: pd.DataFrame, b: pd.DataFrame, tolerance: float = 0.005) -> Dict:
     """Compare two sources' closes on the same view. Returns counts and the worst disagreeing dates."""
     if a is None or b is None or not len(a) or not len(b):

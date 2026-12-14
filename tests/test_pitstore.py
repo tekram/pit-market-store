@@ -598,3 +598,14 @@ def test_quarters_survive_a_company_that_reports_no_gross_profit():
     store.write_parquet(df[~df["concept"].isin(["GrossProfit", "CostOfRevenue", "CostOfGoodsAndServicesSold"])], p)
     q = R.quarters("AAA")
     assert len(q) and all(pd.notna(pd.Timestamp(r["visible_from"])) for r in q)
+
+
+def test_history_starting_long_after_first_filing_is_flagged():
+    from pitstore import quality
+    issues = quality.history_vs_filings(
+        {"CUT": pd.Timestamp("2026-12-02"), "OK": pd.Timestamp("2019-06-20"), "NOFILE": pd.Timestamp("2026-01-05")},
+        {"CUT": pd.Timestamp("2019-08-13", tz="UTC"), "OK": pd.Timestamp("2019-08-13")})
+    assert [i["symbol"] for i in issues] == ["CUT"]
+    assert issues[0]["severity"] == "warn" and issues[0]["check"] == "history_starts_after_filings"
+
+

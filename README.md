@@ -97,6 +97,9 @@ it traded at 645.57. `as_of` defaults to `end`.
 11. **The liquid universe and breadth** are built from stored companies only, so they inherit point 1.
 12. **The S&P member list** is community-maintained from Wikipedia: fine for avoiding today's-winners bias, not
     an official record.
+13. **Yahoo sometimes keeps only the recent part of a history.** In December 2026 it returned 7 bars for a company
+    listed since 2019 and 89 for one listed since 2020. `validate` flags symbols whose bars start more than a
+    year after their first earnings filing (146 of 3,875 here; some are honest re-listings after bankruptcy).
 
 ## Layout
 
