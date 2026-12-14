@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Dict, List, Optional
 
@@ -29,6 +30,7 @@ INDEX_URL = "https://www.sec.gov/Archives/edgar/daily-index/{year}/QTR{q}/form.{
 INDEX_JSON_URL = "https://www.sec.gov/Archives/edgar/daily-index/{year}/QTR{q}/index.{ymd}.json"   # newest days
 ARCHIVE = "https://www.sec.gov/Archives/"
 FORMS = ("4", "4/A")
+WORKERS = 6
 _LINE = re.compile(r"^(\S+)\s{2,}.*?\s{2,}(\d+)\s+(\d{8})\s+(edgar/data/\S+\.txt)\s*$")
 _DOC = re.compile(r"<ownershipDocument>.*?</ownershipDocument>", re.S)
 _ACC = re.compile(r"(\d{10}-\d{2}-\d{6})")
@@ -160,7 +162,7 @@ def _quarterly_last_filed() -> Optional[date]:
     return pd.read_parquet(d / f"{years[-1]}.parquet", columns=["filed"])["filed"].max().date()
 
 
-def fetch_daily(start: Optional[date] = None, end: Optional[date] = None, pause: float = 0.11,
+def fetch_daily(start: Optional[date] = None, end: Optional[date] = None, pause: float = 0.3,
                 max_days: Optional[int] = None, progress: Optional[callable] = None) -> Dict[str, object]:
     """Load every day not yet done from ``start`` (default: the day after the quarterly data ends) to yesterday.
     A day counts as done only when every filing of it was read; rerun to resume."""
@@ -183,13 +185,21 @@ def fetch_daily(start: Optional[date] = None, end: Optional[date] = None, pause:
             out["failed_days"].append(day.isoformat())
             break
         rows, bad = [], 0
-        for acc, path in filings.items():
-            try:
-                doc = http.get(ARCHIVE + path, headers=headers, pause=pause, retries=3)
-                rows.extend(parse_form4(doc.text, acc, day))
-            except Exception as e:
-                bad += 1
-                logger.warning("insiders daily %s %s: %s", day, acc, e)
+
+        def one(item):
+            acc, path = item
+            doc = http.get(ARCHIVE + path, headers=headers, pause=pause, retries=3)
+            return parse_form4(doc.text, acc, day)
+
+        # A filing takes over a second to arrive; WORKERS at once stays under the SEC's 10 requests a second.
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            futures = {pool.submit(one, it): it[0] for it in filings.items()}
+            for fut, acc in futures.items():
+                try:
+                    rows.extend(fut.result())
+                except Exception as e:
+                    bad += 1
+                    logger.warning("insiders daily %s %s: %s", day, acc, e)
         if bad > max(5, len(filings) // 50):          # too many holes: leave the day for the next run
             out["failed_days"].append(day.isoformat())
             continue
