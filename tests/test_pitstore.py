@@ -749,3 +749,80 @@ def test_edgar_refresh_takes_the_stalest_companies_first(monkeypatch):
     assert edgar.refresh_stalest(["NEW", "OLD", "NONE"], limit=2) == {"companies": 2}
     assert asked["syms"] == ["NONE", "OLD"] and asked["kw"] == {"skip_existing": False}     # missing file first
     assert edgar.refresh_stalest(["NEW"], limit=0) == {"companies": 0}
+
+
+_FORM4 = """<SEC-DOCUMENT>junk
+<XML>
+<?xml version="1.0"?>
+<ownershipDocument>
+  <documentType>4</documentType>
+  <issuer><issuerCik>0000001234</issuerCik><issuerName>Aaa Inc</issuerName>
+    <issuerTradingSymbol>NYSE: aaa</issuerTradingSymbol></issuer>
+  <reportingOwner><reportingOwnerId><rptOwnerCik>0000000077</rptOwnerCik><rptOwnerName>Doe Jane</rptOwnerName>
+    </reportingOwnerId><reportingOwnerRelationship><isDirector>1</isDirector><isOfficer>true</isOfficer>
+    <officerTitle>CFO</officerTitle></reportingOwnerRelationship></reportingOwner>
+  <aff10b5One>0</aff10b5One>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-12-09</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode><equitySwapInvolved>0</equitySwapInvolved>
+      </transactionCoding>
+      <transactionAmounts><transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>12.5</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode></transactionAmounts>
+      <postTransactionAmounts><sharesOwnedFollowingTransaction><value>5000</value>
+        </sharesOwnedFollowingTransaction></postTransactionAmounts>
+      <ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature>
+    </nonDerivativeTransaction>
+    <nonDerivativeHolding><ownershipNature/></nonDerivativeHolding>
+  </nonDerivativeTable>
+</ownershipDocument>
+</XML>"""
+
+
+def test_daily_form4_feed_parses_stores_and_yields_to_the_quarterly_file(monkeypatch):
+    from datetime import date
+    from pitstore.sources import http, insiders as I, insiders_daily as D
+
+    idx = ("Form Type   Company Name      CIK      Date Filed  File Name\n" + "-" * 60 + "\n"
+           "4                AAA INC                         1234        20261210    edgar/data/1234/0000000077-26-000001.txt   \n"
+           "4                DOE JANE                        77          20261210    edgar/data/77/0000000077-26-000001.txt     \n"
+           "8-K              AAA INC                         1234        20261210    edgar/data/1234/0000001234-26-000009.txt   \n")
+    assert D.parse_index(idx) == {"0000000077-26-000001": "edgar/data/77/0000000077-26-000001.txt"}
+    js = [{"formType": "4", "fileName": "edgar/data/1234/0000000077-26-000001.txt"},
+          {"formType": "144", "fileName": "edgar/data/1234/0000000099-26-000002.txt"}]
+    assert D.parse_index_json(js) == {"0000000077-26-000001": "edgar/data/1234/0000000077-26-000001.txt"}
+
+    df = D.to_frame(D.parse_form4(_FORM4, "0000000077-26-000001", "2026-12-10"))
+    r = df.iloc[0]
+    assert len(df) == 1 and r.symbol == "AAA" and r.code == "P" and r.acquired == "A" and r.value == 12500.0
+    assert bool(r.is_director) and bool(r.is_officer) and r.title == "CFO" and r.line == 1
+    assert r.available == pd.Timestamp("2026-12-11") and list(df.columns) == I.COLUMNS
+    assert len(I.open_market_buys(df)) == 1                     # the usual screen works on daily rows
+    assert D.parse_form4("no xml here", "x", "2026-12-10") == []
+
+    class R:
+        def __init__(self, text="", j=None): self.text, self._j = text, j
+        def json(self): return self._j
+
+    def fake_get(url, **kw):
+        if "index.20261210.json" in url:
+            return R(j=js)
+        if url.endswith(".json") or url.endswith(".idx"):
+            return None                                           # no index that day
+        return R(_FORM4)
+
+    monkeypatch.setattr(http, "get", fake_get)
+    monkeypatch.setattr(http, "sec_headers", lambda: {"User-Agent": "t"})
+    out = D.fetch_daily(start=date(2026, 12, 9), end=date(2026, 12, 11), pause=0)
+    assert out["days"] == 3 and out["filings"] == 1 and out["rows"] == 1
+    assert D.fetch_daily(start=date(2026, 12, 9), end=date(2026, 12, 11), pause=0)["days"] == 0     # resumes
+    got = api.insider_trades("AAA")
+    assert len(got) == 1 and got["accession"].iloc[0] == "0000000077-26-000001"
+    assert len(api.insider_trades("AAA", codes=("P",), columns=["symbol", "value"])) == 1
+
+    # once the quarterly file reaches that day, the daily copy is no longer read
+    q = df.copy(); q["line"] = 987654
+    store.write_parquet(q, config.table_path("insiders", "2026"))
+    got = api.insider_trades("AAA")
+    assert len(got) == 1 and got["line"].iloc[0] == 987654

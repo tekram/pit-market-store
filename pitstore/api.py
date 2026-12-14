@@ -139,6 +139,29 @@ def insider_trades(symbols: Union[str, Iterable[str], None] = None, start: DateL
         if codes:
             filters.append(("code", "in", list(codes)))
         parts.append(pd.read_parquet(p, filters=filters or None, columns=columns))
+    # The newest months come from the day-by-day Form 4 feed (sources/insiders_daily.py) until the SEC's quarterly
+    # file covers them; a filing present in both is taken from the quarterly file.
+    daily_dir = config.root() / "insiders_daily"
+    if daily_dir.exists():
+        dcols = None if columns is None else sorted(set(columns) | {"accession", "filed"})
+        qdir_years = [int(p.stem) for p in d.glob("*.parquet")] if d.exists() else []
+        covered = None
+        if qdir_years:
+            covered = pd.read_parquet(d / f"{max(qdir_years)}.parquet", columns=["filed"])["filed"].max()
+        for p in sorted(daily_dir.glob("*.parquet")):
+            year = int(p.stem)
+            if (lo is not None and year < lo.year - 1) or (hi is not None and year > hi.year):
+                continue
+            filters = []
+            if want is not None:
+                filters.append(("symbol", "in", want))
+            if codes:
+                filters.append(("code", "in", list(codes)))
+            extra = pd.read_parquet(p, filters=filters or None, columns=dcols)
+            if covered is not None:
+                extra = extra[extra["filed"] > covered]
+            if len(extra):
+                parts.append(extra if columns is None else extra[columns])
     if not parts:
         return pd.DataFrame(columns=columns or _ins.COLUMNS)
     out = pd.concat(parts, ignore_index=True)

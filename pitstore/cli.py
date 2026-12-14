@@ -85,6 +85,11 @@ def cmd_nightly(args):
             out["insiders"] = insiders.fetch_insiders()
         except Exception as e:
             out["insiders"] = f"FAILED: {e}"
+        try:        # Form 4s filed since the SEC's last quarterly file, day by day
+            from .sources import insiders_daily
+            out["insiders_daily"] = insiders_daily.fetch_daily()
+        except Exception as e:
+            out["insiders_daily"] = f"FAILED: {e}"
         try:        # SEC filings: the stalest companies first, the whole universe every few nights
             from .sources import edgar
             liquid = api.universe("liquid_us") if "liquid_us" in api.universes() else []
@@ -131,6 +136,10 @@ def cmd_fetch(args):
         res = alpaca.fetch_intraday(syms or (api.universe("liquid_us") + ["SPY", "QQQ", "IWM"]), args.freq,
                                     start=args.start or None,
                                     progress=lambda i, n, o: print(f"  {i}/{n}  {o}", flush=True))
+    elif what == "insiders-daily":
+        from .sources import insiders_daily
+        res = insiders_daily.fetch_daily(start=date.fromisoformat(args.start) if args.start else None,
+                                         progress=lambda d, o: print(f"  {d}  {o}", flush=True))
     elif what == "short-interest":
         res = S.fetch_finra_short_interest(start=date.fromisoformat(args.start) if args.start else None)
     elif what == "edgar":
@@ -273,7 +282,7 @@ def main(argv=None):
     n = add("nightly", cmd_nightly, "top up everything")
     n.add_argument("--edgar-limit", type=int, default=700, help="SEC companies refreshed per night (0 = none)")
     n.add_argument("--intraday", default="", help="comma list of intraday bar sizes to accrue, e.g. 5m,1h")
-    f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | alpaca | short-volume | short-interest | edgar | insiders | tiingo-list | tiingo | "
+    f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | alpaca | short-volume | short-interest | edgar | insiders | insiders-daily | tiingo-list | tiingo | "
                                 "macro-events")
     f.add_argument("what")
     f.add_argument("--symbols", default="")
