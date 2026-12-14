@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +15,8 @@ import numpy as np
 import pandas as pd
 
 from . import api, config, store
+
+logger = logging.getLogger(__name__)
 
 REVENUE_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet")
 SHARES_TAGS = ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding")
@@ -69,9 +72,35 @@ def company_profiles() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _facts_path(symbol: str):
+    return config.root() / "fundamentals" / f"{config.symbol_to_filename(symbol.upper())}.parquet"
+
+
+def _facts_stamp(symbol: str) -> Optional[int]:
+    """Changes whenever the company's filings file is rewritten (None = no file)."""
+    try:
+        return _facts_path(symbol).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+_FACTS: Dict[str, tuple] = {}          # symbol -> (file stamp, frame): a replay asks for the same file every day
+_INSTANTS: Dict[tuple, tuple] = {}     # (symbol, tags) -> (file stamp, filed days, values)
+
+
 def _facts(symbol: str) -> Optional[pd.DataFrame]:
-    df = store.read_parquet(config.root() / "fundamentals" / f"{config.symbol_to_filename(symbol.upper())}.parquet")
-    return df if df is not None and len(df) else None
+    sym = symbol.upper()
+    stamp = _facts_stamp(sym)
+    if stamp is None:
+        return None
+    hit = _FACTS.get(sym)
+    if hit is None or hit[0] != stamp:
+        if len(_FACTS) > 6000:
+            _FACTS.clear()
+            _INSTANTS.clear()
+        df = store.read_parquet(_facts_path(sym))
+        hit = _FACTS[sym] = (stamp, df if df is not None and len(df) else None)
+    return hit[1]
 
 
 def _first_reported(df: pd.DataFrame) -> pd.DataFrame:
@@ -143,6 +172,37 @@ def quarters(symbol: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def _quarters_cache_path():
+    return config.root() / "_cache" / "quarters_v1.parquet"
+
+
+def quarters_cached(symbols) -> Dict[str, List[Dict[str, Any]]]:
+    """``quarters`` for many symbols, kept on disk between runs (building one takes a fraction of a second;
+    a replay asks for a few thousand). A company whose filings file changed since is rebuilt."""
+    import json
+    path = _quarters_cache_path()
+    old = store.read_parquet(path)
+    have: Dict[str, tuple] = {}
+    if old is not None and len(old):
+        have = {s: (int(m), r) for s, m, r in zip(old["symbol"], old["stamp"], old["rows"])}
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    fresh = []
+    for sym in sorted({s.upper() for s in symbols}):
+        stamp = _facts_stamp(sym)
+        if stamp is None:
+            out[sym] = []
+            continue
+        hit = have.get(sym)
+        if hit is not None and hit[0] == stamp:
+            out[sym] = json.loads(hit[1])
+            continue
+        out[sym] = quarters(sym)
+        fresh.append({"symbol": sym, "stamp": stamp, "rows": json.dumps(out[sym])})
+    if fresh:
+        store.upsert(path, pd.DataFrame(fresh), ["symbol"])
+    return out
+
+
 def visible(rows: List[Dict[str, Any]], day: date, max_quarters: int = 16) -> List[Dict[str, Any]]:
     iso = day.isoformat()
     return [r for r in rows if r["visible_from"] <= iso][-max_quarters:]
@@ -163,11 +223,21 @@ def _yoy(vis: List[Dict[str, Any]], key: str) -> Optional[float]:
     return None
 
 
-def _latest_instant(df: pd.DataFrame, tags, day: pd.Timestamp) -> Optional[float]:
-    f = df[df["concept"].isin(tags) & (df["filed"] <= day)]
-    if not len(f):
-        return None
-    return float(f.sort_values(["filed", "period_end"])["value"].iloc[-1])
+def _latest_instant(df: pd.DataFrame, tags, day: pd.Timestamp, symbol: Optional[str] = None) -> Optional[float]:
+    """Newest value of ``tags`` filed on or before ``day``. With ``symbol`` the sorted rows are kept between
+    calls (a replay asks the same company on every day it has a candidate)."""
+    if symbol is None:
+        f = df[df["concept"].isin(tags) & (df["filed"] <= day)]
+        if not len(f):
+            return None
+        return float(f.sort_values(["filed", "period_end"], kind="stable")["value"].iloc[-1])
+    key, stamp = (symbol.upper(), tuple(tags)), _facts_stamp(symbol)
+    hit = _INSTANTS.get(key)
+    if hit is None or hit[0] != stamp:
+        f = df[df["concept"].isin(tags)].sort_values(["filed", "period_end"], kind="stable")
+        hit = _INSTANTS[key] = (stamp, pd.to_datetime(f["filed"]).to_numpy(), f["value"].to_numpy(dtype=float))
+    n = int(np.searchsorted(hit[1], np.datetime64(pd.Timestamp(day)), side="right"))
+    return float(hit[2][n - 1]) if n else None
 
 
 def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: Optional[List[dict]] = None
@@ -182,7 +252,7 @@ def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: O
     vis = visible(quarter_rows if quarter_rows is not None else quarters(symbol), day)
     if vis:
         out["fq_quarters"] = vis
-    shares = _latest_instant(df, SHARES_TAGS, ts)
+    shares = _latest_instant(df, SHARES_TAGS, ts, symbol)
     # Filers mis-scale share counts (thousands, millions) and foreign issuers report ordinary shares while the US
     # line trades in depositary receipts: an implausible market cap is left out rather than fed to a rule.
     if shares and raw_close and not (MIN_PLAUSIBLE_CAP <= shares * raw_close <= MAX_PLAUSIBLE_CAP):
@@ -190,7 +260,7 @@ def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: O
     if shares and raw_close:
         out["market_cap"] = out["fv_market_cap"] = shares * raw_close
         out["fv_shares_outstanding"] = shares
-    public_float = _latest_instant(df, ("EntityPublicFloat",), ts)
+    public_float = _latest_instant(df, ("EntityPublicFloat",), ts, symbol)
     if public_float and raw_close and shares:
         # Reported once a year in dollars at the price of the report's measurement date: a rough share count.
         out["float_shares"] = out["fv_float_shares"] = min(public_float / raw_close, shares)
@@ -199,7 +269,7 @@ def snapshot(symbol: str, day: date, raw_close: Optional[float], quarter_rows: O
         if g is not None:
             out[key] = g
     ni = [r["net_income"] for r in vis[-4:] if r.get("net_income") is not None]
-    equity = _latest_instant(df, ("StockholdersEquity",), ts)
+    equity = _latest_instant(df, ("StockholdersEquity",), ts, symbol)
     if len(ni) == 4 and equity and equity > 0:
         out["fv_roe_pct"] = 100.0 * sum(ni) / equity
     if out:
