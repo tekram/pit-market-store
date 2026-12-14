@@ -802,7 +802,7 @@ def test_daily_form4_feed_parses_stores_and_yields_to_the_quarterly_file(monkeyp
     assert D.parse_form4("no xml here", "x", "2026-12-10") == []
 
     class R:
-        def __init__(self, text="", j=None): self.text, self._j = text, j
+        def __init__(self, text="", j=None): self.text, self.content, self._j = text, text.encode("utf-8"), j
         def json(self): return self._j
 
     def fake_get(url, **kw):
@@ -826,3 +826,5 @@ def test_daily_form4_feed_parses_stores_and_yields_to_the_quarterly_file(monkeyp
     store.write_parquet(q, config.table_path("insiders", "2026"))
     got = api.insider_trades("AAA")
     assert len(got) == 1 and got["line"].iloc[0] == 987654
+
+

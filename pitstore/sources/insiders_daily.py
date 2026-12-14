@@ -189,7 +189,9 @@ def fetch_daily(start: Optional[date] = None, end: Optional[date] = None, pause:
         def one(item):
             acc, path = item
             doc = http.get(ARCHIVE + path, headers=headers, pause=pause, retries=3)
-            return parse_form4(doc.text, acc, day)
+            # .content, not .text: with no charset in the reply, requests guesses the encoding of the whole
+            # submission, which costs more CPU than the download itself
+            return parse_form4(doc.content.decode("utf-8", "replace"), acc, day)
 
         # A filing takes over a second to arrive; WORKERS at once stays under the SEC's 10 requests a second.
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
