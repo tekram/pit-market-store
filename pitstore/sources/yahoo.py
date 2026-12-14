@@ -111,7 +111,8 @@ def _restate_intraday_if_new_split(sym: str, old: Optional[pd.DataFrame], new_ra
     new = store.normalize_daily(new_raw)
     fresh = new[(new["split"] > 0) & (new["date"] > old["date"].max())]
     for r in fresh.itertuples():
-        store.rescale_intraday_for_split(SOURCE, sym, r.date, float(r.split))
+        for src in store.intraday_sources(sym):
+            store.rescale_intraday_for_split(src, sym, r.date, float(r.split))
 
 
 def update_daily(symbols: Optional[Iterable[str]] = None, *, batch: int = 100, pause: float = 3.0,

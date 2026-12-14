@@ -93,6 +93,11 @@ def cmd_nightly(args):
         out["short_interest"] = S.fetch_finra_short_interest()
     except Exception as e:
         out["short_interest"] = f"FAILED: {e}"
+    try:
+        from .sources import alpaca
+        out["alpaca"] = alpaca.top_up()
+    except Exception as e:
+        out["alpaca"] = f"FAILED: {e}"
     if args.intraday:
         liquid = api.universe("liquid_us") if "liquid_us" in api.universes() else []
         for freq in args.intraday.split(","):
@@ -115,6 +120,11 @@ def cmd_fetch(args):
         res = yahoo.update_intraday(syms or api.universe("liquid_us"), args.freq, force=args.force)
     elif what == "short-volume":
         res = S.fetch_finra_short_volume(start=date.fromisoformat(args.start) if args.start else None)
+    elif what == "alpaca":
+        from .sources import alpaca
+        res = alpaca.fetch_intraday(syms or (api.universe("liquid_us") + ["SPY", "QQQ", "IWM"]), args.freq,
+                                    start=args.start or None,
+                                    progress=lambda i, n, o: print(f"  {i}/{n}  {o}", flush=True))
     elif what == "short-interest":
         res = S.fetch_finra_short_interest(start=date.fromisoformat(args.start) if args.start else None)
     elif what == "edgar":
@@ -256,7 +266,7 @@ def main(argv=None):
     b.add_argument("--symbols-file", default="", help="text file of extra tickers to load, one per line")
     n = add("nightly", cmd_nightly, "top up everything")
     n.add_argument("--intraday", default="", help="comma list of intraday bar sizes to accrue, e.g. 5m,1h")
-    f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | short-volume | short-interest | edgar | insiders | tiingo-list | tiingo | "
+    f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | alpaca | short-volume | short-interest | edgar | insiders | tiingo-list | tiingo | "
                                 "macro-events")
     f.add_argument("what")
     f.add_argument("--symbols", default="")

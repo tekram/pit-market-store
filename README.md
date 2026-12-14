@@ -25,6 +25,7 @@ Status: works for its author, used daily, no promise of support. Issues and pull
 | Insider transactions (Forms 3/4/5) | SEC insider data sets | 2006 | yes (filing date) |
 | Macro release days (FOMC, CPI, jobs, PPI, retail sales, GDP) | ALFRED + Federal Reserve | 1994 | yes |
 | Intraday bars (5m, 1h), accrued forward | Yahoo | last 60 / 730 days | n/a |
+| Intraday bars (1m to 30m), long history, optional | Alpaca (free API key) | 2016 | yes |
 
 No data ships with this repository. You download it yourself, from the sources, under their terms.
 
@@ -43,6 +44,7 @@ python -m pitstore fetch free        # Cboe, FRED, French factors, S&P 500 membe
 python -m pitstore bootstrap         # full Yahoo history for index members + ETFs (+ --symbols-file my.txt)
 python -m pitstore fetch short-volume
 python -m pitstore fetch short-interest   # twice-monthly files from 2018
+python -m pitstore fetch alpaca --symbols SPY,QQQ --freq 5m   # needs ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY
 python -m pitstore fetch edgar       # earnings dates + fundamentals, about 2 s per company
 python -m pitstore fetch insiders    # 83 quarterly files, about 15 minutes
 python -m pitstore fetch macro-events

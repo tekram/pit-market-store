@@ -672,3 +672,42 @@ def test_short_interest_parse_store_and_publication_lag(monkeypatch):
     asked.clear()
     S.fetch_finra_short_interest(end=date(2024, 2, 16))                        # resumes after the last stored date
     assert asked and min(asked) > "20240131"
+
+
+def test_alpaca_intraday_pages_resumes_and_splits_regular_from_extended_hours(monkeypatch):
+    from pitstore.sources import alpaca, http
+
+    monkeypatch.setenv("ALPACA_API_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", "s")
+    bar = lambda t, c: {"t": t, "o": c, "h": c, "l": c, "c": c, "v": 10, "n": 1, "vw": c}
+    pages = {None: {"bars": [bar("2024-01-02T13:00:00Z", 1.0), bar("2024-01-02T14:30:00Z", 2.0)], "next_page_token": "p2"},
+             "p2": {"bars": [bar("2024-01-02T20:55:00Z", 3.0), bar("2024-01-02T21:00:00Z", 4.0)], "next_page_token": None}}
+    calls = []
+
+    class R:
+        def __init__(self, j): self._j = j
+        def json(self): return self._j
+
+    def fake_get(url, headers=None, params=None, **kw):
+        calls.append((url, dict(params)))
+        assert headers["APCA-API-KEY-ID"] == "k"
+        return R(pages[params.get("page_token")])
+
+    monkeypatch.setattr(http, "get", fake_get)
+    out = alpaca.fetch_intraday(["BRK-B"], "5m", end="2024-01-03", pause=0)
+    assert out == {"symbols": 1, "bars": 4, "failed": 0}
+    assert calls[0][0].endswith("/BRK.B/bars") and calls[0][1]["timeframe"] == "5Min" and len(calls) == 2
+    ext = api.intraday("BRK-B", "5m", source="alpaca_ext")
+    reg = api.intraday("BRK-B", "5m", source="alpaca")
+    assert list(ext["close"]) == [1.0, 2.0, 3.0, 4.0]
+    assert list(reg["close"]) == [2.0, 3.0]                  # 08:00 pre-market and the 16:00 bar are left out
+
+    calls.clear()
+    pages[None] = {"bars": [], "next_page_token": None}
+    alpaca.fetch_intraday(["BRK-B"], "5m", end="2024-01-04", pause=0)
+    assert calls[0][1]["start"] == "2024-01-02T21:00:01Z"   # resumes after the last stored bar
+    assert alpaca.stored_symbols("5m") == ["BRK-B"] and store.intraday_sources("BRK-B") == ["alpaca", "alpaca_ext"]
+
+    monkeypatch.delenv("ALPACA_API_KEY_ID")
+    monkeypatch.setattr(alpaca, "credentials", lambda: None)
+    assert alpaca.top_up() == {"skipped": "no key"}

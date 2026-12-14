@@ -188,6 +188,14 @@ def read_intraday(freq: str, source: str, symbol: str) -> Optional[pd.DataFrame]
     return read_parquet(config.bars_path(freq, source, symbol))
 
 
+def intraday_sources(symbol: str) -> List[str]:
+    """Every source holding intraday bars of this symbol, at any bar size."""
+    out = set()
+    for freq in config.INTRADAY_FREQS:
+        out.update(sources_for(symbol, freq))
+    return sorted(out)
+
+
 def rescale_intraday_for_split(source: str, symbol: str, split_date, ratio: float) -> None:
     """A split happened: stored intraday bars before it are on the old share count. Restate them."""
     if not ratio or ratio <= 0 or ratio == 1.0:
