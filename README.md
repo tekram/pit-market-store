@@ -59,7 +59,7 @@ from pitstore import api
 names = api.universe("sp500", as_of="2015-06-30")            # members on that day, not today's
 px = api.panel("close", names, start="2014-01-01", end="2015-06-30", adjust="total", as_of="2015-06-30")
 
-api.bars("AAPL", adjust="raw")         # prices as they traded; "split" and "total" are the other views
+api.bars("AAPL", adjust="raw")["AAPL"] # dict of frames by symbol; "split" and "total" are the other views
 api.series("VIX", as_of="2020-03-16")
 api.earnings_dates("MSFT", as_of="2019-01-01")
 api.fundamentals("MSFT", as_of="2019-01-01")                 # only filings public by then
@@ -125,3 +125,5 @@ A backtester. Use this with vectorbt, backtrader, your own loop, or anything tha
 ## License
 
 MIT. Data you download remains subject to each source's own terms.
+
+Research tool only. Nothing here is investment advice, and no data is shipped with this repository.
