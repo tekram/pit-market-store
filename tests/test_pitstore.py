@@ -828,3 +828,11 @@ def test_daily_form4_feed_parses_stores_and_yields_to_the_quarterly_file(monkeyp
     assert len(got) == 1 and got["line"].iloc[0] == 987654
 
 
+def test_insider_trades_date_filters_work_when_available_is_not_among_the_columns():
+    from pitstore.sources import insiders_daily as D
+    rows = D.parse_form4(_FORM4, "0000000077-26-000001", "2026-12-10") + \
+        D.parse_form4(_FORM4, "0000000077-26-000002", "2026-11-02")
+    store.write_parquet(D.to_frame(rows), config.table_path("insiders_daily", "2026"))
+    got = api.insider_trades("AAA", start="2026-12-01", columns=["filed", "symbol"])
+    assert list(got.columns) == ["filed", "symbol"] and len(got) == 1
+    assert len(api.insider_trades("AAA", as_of="2026-11-15", columns=["filed"])) == 1

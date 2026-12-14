@@ -128,6 +128,9 @@ def insider_trades(symbols: Union[str, Iterable[str], None] = None, start: DateL
     cut = _ts(as_of)
     if cut is not None:
         hi = cut if hi is None else min(hi, cut)
+    asked = columns
+    if columns is not None and "available" not in columns:
+        columns = list(columns) + ["available"]          # the date filters below work on it; dropped at the end
     parts = []
     for p in sorted(d.glob("*.parquet")) if d.exists() else []:
         year = int(p.stem)                       # filing year; ``available`` can spill one day into the next
@@ -163,7 +166,7 @@ def insider_trades(symbols: Union[str, Iterable[str], None] = None, start: DateL
             if len(extra):
                 parts.append(extra if columns is None else extra[columns])
     if not parts:
-        return pd.DataFrame(columns=columns or _ins.COLUMNS)
+        return pd.DataFrame(columns=asked or _ins.COLUMNS)
     out = pd.concat(parts, ignore_index=True)
     if "available" in out.columns:
         if lo is not None:
@@ -171,6 +174,8 @@ def insider_trades(symbols: Union[str, Iterable[str], None] = None, start: DateL
         if hi is not None:
             out = out[out["available"] <= hi]
         out = out.sort_values([c for c in ("available", "symbol") if c in out.columns])
+    if asked is not None:
+        out = out[list(asked)]
     return out.reset_index(drop=True)
 
 
