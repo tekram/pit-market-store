@@ -218,3 +218,72 @@ def fetch_finra_short_volume(start: Optional[date] = None, end: Optional[date] =
     flush()
     store.log_run("short_volume", "finra", days=days, rows=rows)
     return {"days": days, "rows": rows}
+
+
+# ── FINRA short interest (twice a month) ──────────────────────────────────────────────────────────────────────
+FINRA_SI_URL = "https://cdn.finra.org/equity/otcmarket/biweekly/shrt{ymd}.csv"
+FINRA_SI_FIRST_DAY = date(2018, 1, 1)
+# Positions are as of the settlement date (the 15th and the last business day of the month). FINRA publishes
+# them 7 business days later, after the close; 9 keeps a market holiday in between from leaking a day early.
+FINRA_SI_PUBLICATION_LAG_BDAYS = 9
+
+
+def parse_finra_short_interest(text: str) -> pd.DataFrame:
+    # Newer files quote every field, older ones quote nothing and carry stray quotes inside company names:
+    # read with quoting off and strip the quotes ourselves (no field holds the separator).
+    df = pd.read_csv(io.StringIO(text), sep="|", dtype=str, quoting=3, on_bad_lines="skip")
+    df.columns = [c.strip().strip('"') for c in df.columns]
+    df = df.apply(lambda c: c.str.strip().str.strip('"'))
+    df = df[df["settlementDate"].str.fullmatch(r"\d{4}-\d{2}-\d{2}", na=False)]
+    num = lambda c: pd.to_numeric(df[c], errors="coerce")
+    settle = pd.to_datetime(df["settlementDate"])
+    out = pd.DataFrame({
+        "date": settle,
+        "symbol": df["symbolCode"].str.upper().str.strip(),
+        "short_interest": num("currentShortPositionQuantity"),
+        "prev_short_interest": num("previousShortPositionQuantity"),
+        "avg_daily_volume": num("averageDailyVolumeQuantity"),
+        "days_to_cover": num("daysToCoverQuantity"),
+        "market": df["marketClassCode"].str.strip(),
+        "split_flag": df["stockSplitFlag"].fillna("").str.strip(),
+        "revision_flag": df["revisionFlag"].fillna("").str.strip(),
+        "available": settle + pd.offsets.BDay(FINRA_SI_PUBLICATION_LAG_BDAYS),
+    })
+    return out.dropna(subset=["short_interest"]).drop_duplicates(["date", "symbol"]).reset_index(drop=True)
+
+
+def _si_probe_day(d: date) -> bool:
+    """Settlement dates fall on the 15th or the month's last day, moved back to a business day."""
+    last = (d.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    return d.weekday() < 5 and (11 <= d.day <= 15 or d.day >= last.day - 4)
+
+
+def fetch_finra_short_interest(start: Optional[date] = None, end: Optional[date] = None) -> Dict[str, int]:
+    """One file per settlement date, stored per year. Resumes after the last stored settlement date."""
+    end = end or date.today()
+    d_root = config.root() / "short_interest"
+    if start is None:
+        start = FINRA_SI_FIRST_DAY
+        years = sorted(int(p.stem) for p in d_root.glob("*.parquet")) if d_root.exists() else []
+        if years:
+            last = pd.read_parquet(d_root / f"{years[-1]}.parquet", columns=["date"])["date"].max()
+            start = (last + pd.Timedelta(days=1)).date()
+    files, rows = 0, 0
+    d = max(start, FINRA_SI_FIRST_DAY)
+    while d <= end:
+        if _si_probe_day(d):
+            try:        # FINRA's CDN answers 403 for a day with no file
+                r = http.get(FINRA_SI_URL.format(ymd=d.strftime("%Y%m%d")), allow_404=True,
+                             missing_codes=(403, 404), retries=3, pause=0.15)
+            except http.SourceUnavailable as e:
+                logger.warning("finra short interest %s: %s (stopping here; rerun resumes)", d, e)
+                break
+            if r is not None and r.text.strip():
+                df = parse_finra_short_interest(r.text)
+                if len(df):
+                    for year, part in df.groupby(df["date"].dt.year):
+                        store.upsert(d_root / f"{int(year)}.parquet", part, ["date", "symbol"])
+                    files, rows = files + 1, rows + len(df)
+        d += timedelta(days=1)
+    store.log_run("short_interest", "finra", files=files, rows=rows)
+    return {"files": files, "rows": rows}

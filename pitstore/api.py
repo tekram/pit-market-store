@@ -288,6 +288,35 @@ def short_volume(symbols: Union[str, Iterable[str]], start: DateLike = None, end
     return out.sort_values(["symbol", "date"]).reset_index(drop=True)
 
 
+def short_interest(symbols: Union[str, Iterable[str]], start: DateLike = None, end: DateLike = None,
+                   as_of: DateLike = None) -> pd.DataFrame:
+    """FINRA short interest, twice a month: date (settlement day the position was counted), symbol,
+    short_interest (shares), prev_short_interest, avg_daily_volume, days_to_cover, market, available.
+    ``available`` is the first day a trader could have had the number (published about 7 business days after
+    settlement; 9 are assumed). ``as_of`` keeps only rows available by then: filter on that, never on ``date``.
+    Shares are as reported, not split-adjusted (``split_flag`` marks a split in the period)."""
+    want = set(_as_list(symbols))
+    d = config.root() / "short_interest"
+    lo, hi, cut = _ts(start), _ts(end), _ts(as_of)
+    parts = []
+    for p in sorted(d.glob("*.parquet")) if d.exists() else []:
+        year = int(p.stem)
+        if (lo is not None and year < lo.year) or (hi is not None and year > hi.year):
+            continue
+        parts.append(pd.read_parquet(p, filters=[("symbol", "in", sorted(want))]))
+    if not parts:
+        return pd.DataFrame(columns=["date", "symbol", "short_interest", "prev_short_interest", "avg_daily_volume",
+                                     "days_to_cover", "market", "split_flag", "revision_flag", "available"])
+    out = pd.concat(parts, ignore_index=True)
+    if lo is not None:
+        out = out[out["date"] >= lo]
+    if hi is not None:
+        out = out[out["date"] <= hi]
+    if cut is not None:
+        out = out[out["available"] <= cut]
+    return out.sort_values(["symbol", "date"]).reset_index(drop=True)
+
+
 # ── SQL over everything (optional) ────────────────────────────────────────────────────────────────────────────
 def sql(query: str) -> pd.DataFrame:
     """Run SQL across the store with DuckDB (``pip install duckdb``). Views: ``bars_<source>`` (daily, with a

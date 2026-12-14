@@ -172,6 +172,7 @@ def update_daily(symbols: Optional[Iterable[str]] = None, *, batch: int = 100, p
 
 
 TOPUP_PERIODS = {"1h": "1mo", "30m": "1mo", "15m": "1mo", "5m": "1mo", "1m": "5d"}
+TOPUP_SAFE_DAYS = {"1h": 21, "30m": 21, "15m": 21, "5m": 21, "1m": 3}    # older than this: the window would leave a hole
 
 
 def missing_universe_symbols(max_retry: int = 400) -> List[str]:
@@ -202,24 +203,37 @@ def missing_universe_symbols(max_retry: int = 400) -> List[str]:
 def update_intraday(symbols: Iterable[str], freq: str = "5m", *, batch: int = 25, pause: float = 5.0,
                     force: bool = False, topup: bool = False) -> int:
     """Append the newest intraday bars. Run it on a schedule and the store keeps what Yahoo later forgets.
-    ``topup=True`` asks only for the recent window (nightly); the default asks for all Yahoo will give."""
+    ``topup=True`` asks only for the recent window (nightly); the default asks for all Yahoo will give.
+    A top-up still asks for everything for a symbol with no stored bars or whose last bar is older than the
+    recent window covers: otherwise a new name would never get the two years of hourly bars Yahoo holds today,
+    and a paused task would leave a hole that can no longer be filled once Yahoo forgets it."""
     if freq not in INTRADAY_PERIODS:
         raise ValueError(f"freq must be one of {sorted(INTRADAY_PERIODS)}")
     wait_until_allowed(force)
     syms = sorted({s.upper() for s in symbols})
     written = 0
-    for chunk in _batches(syms, batch):
-        wait_until_allowed(force)
-        try:
-            got = _download(chunk, period=(TOPUP_PERIODS if topup else INTRADAY_PERIODS)[freq], interval=freq,
-                            prepost=False)
-        except Exception as e:
-            logger.warning("yahoo intraday batch failed: %s", e)
-            got = {}
-        for sym, df in got.items():
-            df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
-            df.index.name = "ts"
-            written += 1 if store.write_intraday(freq, SOURCE, sym, df.reset_index()) else 0
-        time.sleep(pause)
+    runs = [(syms, INTRADAY_PERIODS[freq])]
+    if topup:
+        cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=TOPUP_SAFE_DAYS[freq])
+        fresh = []
+        for sym in syms:
+            old = store.read_parquet(config.bars_path(freq, SOURCE, sym), columns=["ts"])
+            if old is not None and len(old) and pd.to_datetime(old["ts"], utc=True).max() >= cutoff:
+                fresh.append(sym)
+        stale = [x for x in syms if x not in set(fresh)]
+        runs = [(stale, INTRADAY_PERIODS[freq]), (fresh, TOPUP_PERIODS[freq])]
+    for group, period in runs:
+        for chunk in _batches(group, batch):
+            wait_until_allowed(force)
+            try:
+                got = _download(chunk, period=period, interval=freq, prepost=False)
+            except Exception as e:
+                logger.warning("yahoo intraday batch failed: %s", e)
+                got = {}
+            for sym, df in got.items():
+                df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
+                df.index.name = "ts"
+                written += 1 if store.write_intraday(freq, SOURCE, sym, df.reset_index()) else 0
+            time.sleep(pause)
     store.log_run(f"bars_{freq}", SOURCE, requested=len(syms), written=written)
     return written

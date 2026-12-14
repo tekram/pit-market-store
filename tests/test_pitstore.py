@@ -609,3 +609,66 @@ def test_history_starting_long_after_first_filing_is_flagged():
     assert issues[0]["severity"] == "warn" and issues[0]["check"] == "history_starts_after_filings"
 
 
+def test_intraday_top_up_asks_for_everything_when_a_symbol_is_new_or_stale(monkeypatch):
+    from pitstore.sources import yahoo
+
+    now = pd.Timestamp.now(tz="UTC").floor("h")
+    def hourly(end, n=5):
+        ts = pd.date_range(end=end, periods=n, freq="h")
+        return pd.DataFrame({"ts": ts, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0})
+    store.write_intraday("1h", "yahoo", "FRESH", hourly(now - pd.Timedelta(days=2)))
+    store.write_intraday("1h", "yahoo", "STALE", hourly(now - pd.Timedelta(days=40)))
+    asked = {}
+
+    def fake_download(symbols, **kw):
+        for s in symbols:
+            asked[s] = kw["period"]
+        return {}
+
+    monkeypatch.setattr(yahoo, "_download", fake_download)
+    monkeypatch.setattr(yahoo, "wait_until_allowed", lambda force=False, poll=300: None)
+    yahoo.update_intraday(["FRESH", "STALE", "NEW"], "1h", pause=0, topup=True)
+    assert asked == {"FRESH": "1mo", "STALE": "730d", "NEW": "730d"}
+
+    asked.clear()
+    yahoo.update_intraday(["FRESH"], "1h", pause=0)          # not a top-up: always everything
+    assert asked == {"FRESH": "730d"}
+
+
+def test_short_interest_parse_store_and_publication_lag(monkeypatch):
+    from datetime import date
+    from pitstore.sources import free_series as S, http
+
+    head = ("accountingYearMonthNumber|symbolCode|issueName|issuerServicesGroupExchangeCode|marketClassCode|"
+            "currentShortPositionQuantity|previousShortPositionQuantity|stockSplitFlag|averageDailyVolumeQuantity|"
+            "daysToCoverQuantity|revisionFlag|changePercent|changePreviousNumber|settlementDate\n")
+    quoted = ('"20240131"|"AAA"|"Aaa Inc."|"A"|"NYSE"|"1000"|"800"||"500"|"2.00"||"25.00"|"200"|"2024-01-31"\n')
+    plain = ("20240115|AAA|Aaa Inc.|A|NYSE|800|700||400|2.00||14.29|100|2024-01-12\n"
+             '20240115|QQQQ|Odd "Name Corp|A|NYSE|5|5||1|5.00||0|0|2024-01-12\n')        # stray quote in a name
+    df = S.parse_finra_short_interest(head + quoted)
+    assert df["short_interest"].iloc[0] == 1000 and df["date"].iloc[0] == pd.Timestamp("2024-01-31")
+    assert df["available"].iloc[0] == pd.Timestamp("2024-02-13")              # 9 business days later
+
+    assert S._si_probe_day(date(2024, 1, 12)) and S._si_probe_day(date(2024, 1, 31))
+    assert not S._si_probe_day(date(2024, 1, 22)) and not S._si_probe_day(date(2024, 1, 13))   # mid-window, Saturday
+
+    files = {"20240112": head + plain, "20240131": head + quoted}
+    asked = []
+
+    class R:
+        def __init__(self, text): self.text = text
+
+    def fake_get(url, **kw):
+        ymd = url.rsplit("shrt", 1)[1][:8]
+        asked.append(ymd)
+        return R(files[ymd]) if ymd in files else None
+
+    monkeypatch.setattr(http, "get", fake_get)
+    out = S.fetch_finra_short_interest(start=date(2024, 1, 1), end=date(2024, 2, 5))
+    assert out == {"files": 2, "rows": 3} and "20240122" not in asked
+    got = api.short_interest("AAA")
+    assert list(got["short_interest"]) == [800, 1000]
+    assert list(api.short_interest("AAA", as_of="2024-02-05")["short_interest"]) == [800]     # Jan 31 not public yet
+    asked.clear()
+    S.fetch_finra_short_interest(end=date(2024, 2, 16))                        # resumes after the last stored date
+    assert asked and min(asked) > "20240131"

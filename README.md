@@ -20,6 +20,7 @@ Status: works for its author, used daily, no promise of support. Issues and pull
 | Liquid US stock universe by month | computed from the bars | 1990 | yes (survivors only, see below) |
 | Breadth: % above 50/200-day, new highs/lows, McClellan | computed from the bars | 1998 | yes |
 | Daily short-sale volume | FINRA | 2018-08 | yes |
+| Short interest (shares short, twice a month) | FINRA | 2018 | yes (publication lag applied) |
 | Earnings release dates, fundamentals as first reported | SEC EDGAR | 2004 / 2009 | yes (filing time) |
 | Insider transactions (Forms 3/4/5) | SEC insider data sets | 2006 | yes (filing date) |
 | Macro release days (FOMC, CPI, jobs, PPI, retail sales, GDP) | ALFRED + Federal Reserve | 1994 | yes |
@@ -41,6 +42,7 @@ export SEC_USER_AGENT="Your Name you@example.com"   # required by sec.gov for th
 python -m pitstore fetch free        # Cboe, FRED, French factors, S&P 500 member history
 python -m pitstore bootstrap         # full Yahoo history for index members + ETFs (+ --symbols-file my.txt)
 python -m pitstore fetch short-volume
+python -m pitstore fetch short-interest   # twice-monthly files from 2018
 python -m pitstore fetch edgar       # earnings dates + fundamentals, about 2 s per company
 python -m pitstore fetch insiders    # 83 quarterly files, about 15 minutes
 python -m pitstore fetch macro-events
@@ -94,6 +96,8 @@ it traded at 645.57. `as_of` defaults to `end`.
    (companies reporting under other items), nothing before August 2004.
 9. **Fundamentals are as first reported**, tagged by filing date; sector is the company's current SIC code.
 10. **FINRA short volume** is off-exchange short-selling flow, not short interest, and not total volume.
+    **Short interest** is a separate table (`api.short_interest`): shares as reported, not split-adjusted, and its
+    `available` date assumes 9 business days from settlement to publication. Use `as_of`, never the settlement date.
 11. **The liquid universe and breadth** are built from stored companies only, so they inherit point 1.
 12. **The S&P member list** is community-maintained from Wikipedia: fine for avoiding today's-winners bias, not
     an official record.
@@ -109,7 +113,7 @@ it traded at 645.57. `as_of` defaults to `end`.
   bars/5m|1h/<source>/...
   series/<NAME>.parquet                 date, value, available
   universe/<name>.parquet
-  earnings/  fundamentals/  insiders/  short_volume/  calendar/  meta/
+  earnings/  fundamentals/  insiders/  short_volume/  short_interest/  calendar/  meta/
   _manifest/runs.jsonl                  every load, with counts
 ```
 
