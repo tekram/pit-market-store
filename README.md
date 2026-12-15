@@ -21,6 +21,7 @@ Status: works for its author, used daily, no promise of support. Issues and pull
 | Breadth: % above 50/200-day, new highs/lows, McClellan | computed from the bars | 1998 | yes |
 | Daily short-sale volume | FINRA | 2018-08 | yes |
 | Short interest (shares short, twice a month) | FINRA | 2018 | yes (publication lag applied) |
+| Expected earnings dates, next 45 days (`api.expected_earnings`) | Nasdaq public calendar | the day you first fetch it (no archive) | yes (first / last day each entry was seen) |
 | Earnings release dates, fundamentals as first reported | SEC EDGAR | 2004 / 2009 | yes (filing time) |
 | Insider transactions (Forms 3/4/5) | SEC insider data sets | 2006 | yes (filing date) |
 | Macro release days (FOMC, CPI, jobs, PPI, retail sales, GDP) | ALFRED + Federal Reserve | 1994 | yes |

@@ -836,3 +836,39 @@ def test_insider_trades_date_filters_work_when_available_is_not_among_the_column
     got = api.insider_trades("AAA", start="2026-12-01", columns=["filed", "symbol"])
     assert list(got.columns) == ["filed", "symbol"] and len(got) == 1
     assert len(api.insider_trades("AAA", as_of="2026-11-15", columns=["filed"])) == 1
+
+
+# ── Expected earnings calendar ────────────────────────────────────────────────────────────────────────────────
+def test_earnings_calendar_keeps_first_and_last_sighting_and_reads_point_in_time():
+    from datetime import date
+    from pitstore.sources import earnings_calendar as C
+
+    def payload(*rows):
+        return {"data": {"rows": [{"symbol": s, "time": t} for s, t in rows]}}
+
+    days = {"2026-12-16": payload(("JBL", "time-pre-market"), ("BRK.B", "time-after-hours"), ("", "x")),
+            "2026-12-17": payload(("FDX", "time-not-supplied"))}
+    get = lambda url: days.get(url.rsplit("=", 1)[1], {"data": {"rows": None}})
+    out = C.fetch_calendar(days_ahead=4, today=date(2026, 12, 14), pause=0, get=get)
+    assert out["rows"] == 3 and out["failed_days"] == 0
+    got = api.expected_earnings(as_of="2026-12-14")
+    assert list(got["symbol"]) == ["BRK-B", "FDX", "JBL"] and list(got["session"]) == ["amc", "unknown", "bmo"]
+    assert len(api.expected_earnings(as_of="2026-12-11")) == 0                  # not known before the first fetch
+
+    days["2026-12-17"] = payload()                                              # FDX moved: no longer listed
+    days["2026-12-22"] = payload(("FDX", "time-after-hours"))
+    C.fetch_calendar(days_ahead=8, today=date(2026, 12, 15), pause=0, get=get)
+    C.fetch_calendar(days_ahead=8, today=date(2026, 12, 21), pause=0, get=get)
+    df = store.read_parquet(C.path())
+    old = df[(df["symbol"] == "FDX") & (df["date"] == pd.Timestamp("2026-12-17"))].iloc[0]
+    assert old["first_seen"] == pd.Timestamp("2026-12-14") and old["last_seen"] == pd.Timestamp("2026-12-14")
+    assert list(api.expected_earnings("FDX", as_of="2026-12-14")["date"]) == [pd.Timestamp("2026-12-17")]
+    assert list(api.expected_earnings("FDX", as_of="2026-12-15")["date"]) == [pd.Timestamp("2026-12-17"),
+                                                                              pd.Timestamp("2026-12-22")]
+    assert list(api.expected_earnings("FDX", as_of="2026-12-21")["date"]) == [pd.Timestamp("2026-12-22")]
+    assert len(api.expected_earnings("JBL", as_of="2026-12-17")) == 0           # its date has passed
+
+    boom = lambda url: (_ for _ in ()).throw(RuntimeError("down"))
+    assert C.fetch_calendar(days_ahead=2, today=date(2026, 12, 21), pause=0, get=boom) == {"rows": 0, "failed_days": 3}
+
+

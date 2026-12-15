@@ -316,6 +316,27 @@ def short_volume(symbols: Union[str, Iterable[str]], start: DateLike = None, end
     return out.sort_values(["symbol", "date"]).reset_index(drop=True)
 
 
+EXPECTED_EARNINGS_STALE_DAYS = 5      # an entry the calendar stopped listing this long before as_of is dropped
+
+
+def expected_earnings(symbols: Union[str, Iterable[str], None] = None, as_of: DateLike = None) -> pd.DataFrame:
+    """Upcoming earnings dates as the calendar showed them on ``as_of`` (default today): symbol, date, session
+    (bmo / amc / unknown), first_seen, last_seen. Only dates on or after ``as_of``, only entries first seen by then
+    and still listed within the few days before it. No history before the day the calendar was first fetched."""
+    from .sources import earnings_calendar
+    cols = ["symbol", "date", "session", "first_seen", "last_seen"]
+    df = store.read_parquet(earnings_calendar.path())
+    if df is None or not len(df):
+        return pd.DataFrame(columns=cols)
+    when = _ts(as_of) or pd.Timestamp.today().normalize()
+    seen_by = df["last_seen"].where(df["last_seen"] <= when, when)        # a later sighting proves it was still listed
+    df = df[(df["first_seen"] <= when) & (df["date"] >= when)
+            & (seen_by >= when - pd.Timedelta(days=EXPECTED_EARNINGS_STALE_DAYS))]
+    if symbols is not None:
+        df = df[df["symbol"].isin(set(_as_list(symbols)))]
+    return df[cols].sort_values(["symbol", "date"]).reset_index(drop=True)
+
+
 def short_interest(symbols: Union[str, Iterable[str]], start: DateLike = None, end: DateLike = None,
                    as_of: DateLike = None) -> pd.DataFrame:
     """FINRA short interest, twice a month: date (settlement day the position was counted), symbol,

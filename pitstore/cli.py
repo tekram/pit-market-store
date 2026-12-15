@@ -104,6 +104,11 @@ def cmd_nightly(args):
         out["short_interest"] = S.fetch_finra_short_interest()
     except Exception as e:
         out["short_interest"] = f"FAILED: {e}"
+    try:        # who is scheduled to report in the next weeks (one request per calendar day)
+        from .sources import earnings_calendar
+        out["earnings_calendar"] = earnings_calendar.fetch_calendar()
+    except Exception as e:
+        out["earnings_calendar"] = f"FAILED: {e}"
     try:
         from .sources import alpaca
         out["alpaca"] = alpaca.top_up()
@@ -154,6 +159,9 @@ def cmd_fetch(args):
     elif what == "insiders":
         from .sources import insiders
         res = insiders.fetch_insiders(start=(args.start or "2006q1").lower().replace("-", ""))
+    elif what == "earnings-calendar":
+        from .sources import earnings_calendar
+        res = earnings_calendar.fetch_calendar()
     else:
         raise SystemExit(f"unknown fetch target {what}")
     print(json.dumps(res, default=str))
@@ -283,7 +291,7 @@ def main(argv=None):
     n.add_argument("--edgar-limit", type=int, default=700, help="SEC companies refreshed per night (0 = none)")
     n.add_argument("--intraday", default="", help="comma list of intraday bar sizes to accrue, e.g. 5m,1h")
     f = add("fetch", cmd_fetch, "one source: free | yahoo | intraday | alpaca | short-volume | short-interest | edgar | insiders | insiders-daily | tiingo-list | tiingo | "
-                                "macro-events")
+                                "macro-events | earnings-calendar")
     f.add_argument("what")
     f.add_argument("--symbols", default="")
     f.add_argument("--freq", default="5m")
